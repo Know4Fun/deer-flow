@@ -91,8 +91,18 @@ def _validate_backend_base_url(cfg: dict, base_url: str) -> str | None:
     return validate_delegated_backend_url(base_url, network_isolation_confirmed=network_isolation_confirmed)
 
 
-@tool("web_search", parse_docstring=True)
-def web_search_tool(query: str) -> str:
+def _error_result(exc: Exception) -> tuple[str, dict[str, dict[str, int]] | None]:
+    content = f"Error: {exc}"
+    # The SDK can also raise for a failed operation served with HTTP 200.
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    if isinstance(status, int) and 400 <= status <= 599:
+        return content, {"deerflow_http_response": {"status_code": status}}
+    return content, None
+
+
+@tool("web_search", parse_docstring=True, response_format="content_and_artifact")
+def web_search_tool(query: str) -> tuple[str, dict[str, dict[str, int]] | None]:
     """Search the web.
 
     Args:
@@ -117,14 +127,13 @@ def web_search_tool(query: str) -> str:
             }
             for item in web_results
         ]
-        json_results = json.dumps(normalized_results, indent=2, ensure_ascii=False)
-        return json_results
+        return json.dumps(normalized_results, indent=2, ensure_ascii=False), None
     except Exception as e:
-        return f"Error: {str(e)}"
+        return _error_result(e)
 
 
-@tool("web_fetch", parse_docstring=True)
-def web_fetch_tool(url: str) -> str:
+@tool("web_fetch", parse_docstring=True, response_format="content_and_artifact")
+def web_fetch_tool(url: str) -> tuple[str, dict[str, dict[str, int]] | None]:
     """Fetch the contents of a web page at a given URL.
     Only fetch EXACT URLs that have been provided directly by the user or have been returned in results from the web_search and web_fetch tools.
     This tool can NOT access content that requires authentication, such as private Google Docs or pages behind login walls.
@@ -139,11 +148,11 @@ def web_fetch_tool(url: str) -> str:
         allow_private_addresses = _coerce_bool(cfg.get("allow_private_addresses"), False)
         url_error = validate_public_http_url(url, allow_private_addresses=allow_private_addresses)
         if url_error:
-            return url_error
+            return url_error, None
         base_url = _resolve_fastcrw_base_url(cfg)
         backend_error = _validate_backend_base_url(cfg, base_url)
         if backend_error:
-            return backend_error
+            return backend_error, None
         client = _get_fastcrw_client("web_fetch", cfg=cfg, base_url=base_url)
         result = client.scrape(url, formats=["markdown"])
 
@@ -152,8 +161,8 @@ def web_fetch_tool(url: str) -> str:
         title = metadata.title if metadata and metadata.title else "Untitled"
 
         if not markdown_content:
-            return "Error: No content found"
+            return "Error: No content found", None
     except Exception as e:
-        return f"Error: {str(e)}"
+        return _error_result(e)
 
-    return f"# {title}\n\n{markdown_content[:4096]}"
+    return f"# {title}\n\n{markdown_content[:4096]}", None
