@@ -24,6 +24,7 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import cached_property
+from itertools import permutations
 from time import monotonic
 from typing import TYPE_CHECKING, Annotated, Any
 
@@ -47,6 +48,9 @@ MAX_REGEX_FIELD_CHARS = 65_536
 REGEX_QUERY_TIMEOUT_SECONDS = 0.1
 MAX_KEYWORD_QUERY_CHARS = 256
 MAX_KEYWORD_QUERY_TERMS = 16
+
+_KEYWORD_SENTENCE_MARKERS = frozenset("a an and are for from is of or the with".split())
+_KEYWORD_FUNCTION_WORDS = _KEYWORD_SENTENCE_MARKERS | frozenset("can do does how i in on to what when where which who why".split())
 
 
 class ToolSearchLimitError(ValueError):
@@ -174,24 +178,62 @@ class DeferredToolCatalog:
         return [t for _, t in scored][:MAX_RESULTS]
 
 
-def _rank_catalog_keywords(query: str, tools: tuple[BaseTool, ...]) -> list[BaseTool]:
-    """Rank literal terms by coverage, then name hits, preserving catalog ties.
+def _keyword_score(terms: tuple[str, ...], name: str, description: str, name_parts: list[str]) -> tuple[int, int, int]:
+    """Count each term once, preferring name hits, then whole name parts on ties."""
+    coverage = name_hits = part_hits = 0
+    for term in terms:
+        if term in name:
+            name_hits += 1
+            if term == name or term in name_parts:
+                part_hits += 1
+        elif term not in description:
+            continue
+        coverage += 1
+    return coverage, name_hits, part_hits
 
-    Bound the query before case folding or splitting. Unlike skill intent
-    search, punctuation stays literal so tool names such as ``c++`` and dotted
-    namespaces remain searchable without interpreting model text as regex.
+
+def _rank_catalog_keywords(query: str, tools: tuple[BaseTool, ...]) -> list[BaseTool]:
+    """Rank by subject coverage first, preserving literal matches and catalog ties.
+
+    Bound the query before case folding or splitting. Only the name tie-breaker
+    uses separators. Queries such as ``c++`` and dotted names stay literal.
     """
     terms = tuple(dict.fromkeys(query[:MAX_KEYWORD_QUERY_CHARS].casefold().split()))[:MAX_KEYWORD_QUERY_TERMS]
     if not terms:
         return []
-    scored: list[tuple[tuple[int, int], BaseTool]] = []
+    # Require more than one signal of sentence structure before discounting
+    # function words. "in" can distinguish "log in" from "log", even in questions.
+    subject_terms = terms
+    common_terms: tuple[str, ...] = ()
+    if len(_KEYWORD_SENTENCE_MARKERS.intersection(terms)) >= 2:
+        subject_terms = tuple(term for term in terms if term not in _KEYWORD_FUNCTION_WORDS)
+        common_terms = tuple(term for term in terms if term in _KEYWORD_FUNCTION_WORDS)
+
+    # The term cap bounds this to 240 pairs. Only credit a compound that fills
+    # a whole name part, so "check in" favors "checkIn" over "check_inventory".
+    compounds: dict[str, set[str]] = {}
+    for left, right in permutations(terms, 2):
+        compounds.setdefault(left + right, set()).update((left, right))
+
+    scored: list[tuple[tuple[int, ...], BaseTool]] = []
     for candidate in tools:
         name = candidate.name.casefold()
         description = (candidate.description or "").casefold()
-        name_hits = sum(term in name for term in terms)
-        coverage = sum(term in name or term in description for term in terms)
-        if coverage:
-            scored.append(((coverage, name_hits), candidate))
+        name_parts = name.replace("-", "_").replace(".", "_").replace("/", "_").split("_")
+        if compounds:
+            for part in name_parts.copy():
+                if part in compounds:
+                    name_parts.extend(compounds[part])
+        coverage, name_hits, part_hits = _keyword_score(subject_terms, name, description, name_parts)
+        common_coverage, common_names, common_parts = _keyword_score(common_terms, name, description, name_parts)
+        if not (coverage or common_coverage):
+            continue
+        # Only a complete subject match earns priority for its name. On a
+        # partial match like "log" in "log in with a password", the remaining
+        # words can still distinguish a description from an unrelated name.
+        name_priority = (name_hits, part_hits) if coverage == len(subject_terms) else (0, 0)
+        score = (coverage, *name_priority, coverage + common_coverage, name_hits + common_names, part_hits + common_parts)
+        scored.append((score, candidate))
     scored.sort(key=lambda item: item[0], reverse=True)
     return [candidate for _, candidate in scored[:MAX_RESULTS]]
 
@@ -246,10 +288,13 @@ def build_tool_search_tool(catalog: DeferredToolCatalog) -> BaseTool:
 
         Query forms:
           - "select:Read,Edit" -- fetch these exact tools by name
-          - "keywords:notebook jupyter" -- literal terms in any order; rank by
-            term coverage, then name hits; up to 5 matches. Uses the first 256
-            characters after the prefix and at most 16 unique whitespace-separated
-            terms, case-insensitively. Punctuation is literal; ties keep catalog order.
+          - "keywords:notebook jupyter" -- literal substrings in any order. Rank by
+            distinct term coverage, then name hits, then full name or name part
+            hits (separators: _ - . /). Two terms can fill one part, as in
+            "check in" for "checkIn". In questions like "what is the weather",
+            compare subject terms first. Ties keep catalog order. Up to 5 matches.
+            Uses the first 256 characters after the prefix and at most 16 unique
+            whitespace-separated terms, case-insensitively. Punctuation is literal.
           - "jupyter.*notebook" -- regex on name and description, name matches first
           - "+slack send" -- require "slack" in the name, rank by the remaining regex
         Queries without a prefix keep regex semantics (invalid regex is literal).

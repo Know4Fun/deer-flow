@@ -111,7 +111,13 @@ including when a server configuration is edited at the same time.
 
 `extensions_config.json` accepts UTF-8 with or without a leading byte-order mark (BOM), including files saved as UTF-8 with BOM by an editor.
 
-When deferred MCP tool discovery is enabled, `tool_search` supports opt-in literal keyword queries such as `keywords:notebook jupyter`. Keywords match names and descriptions in any order, ranked by distinct term coverage and then name hits; ties retain catalog order. This mode uses the first 256 characters after the prefix and at most 16 unique whitespace-separated terms, returning up to five tools. Punctuation stays literal. Bare queries and `+required` ranking keep their existing regular-expression semantics; `select:tool_a,tool_b` still fetches all exact, case-sensitive name matches.
+When deferred MCP tool discovery is enabled, use `keywords:notebook jupyter` to find literal substrings in tool names and descriptions in any order. Search ignores case and uses the first 256 characters after the prefix and up to 16 distinct whitespace-separated terms. Punctuation stays literal.
+
+`keywords:` ranks tools by the number of distinct terms matched, then by how many match the name, then by how many match the full name or a whole name part separated by `_`, `-`, `.` or `/`. For example, `keywords:log` ranks `audit_log` ahead of `catalog`. Two distinct terms can also fill one whole part, so `keywords:check in` favors `checkIn` over `check_inventory`.
+
+When the query contains at least two distinct words from `a an and are for from is of or the with`, the search first compares how many terms match after setting aside common English words. If tools match all those subject terms, name and whole-part hits on those terms break ties. For partial matches and remaining ties, the usual ranking applies to the full query. This keeps `is` and `the` from dominating `keywords:what is the weather` while preserving both terms in `keywords:log in`. Ties retain catalog order, and the search returns up to five tools.
+
+Bare queries and `+required` ranking keep their existing regular-expression semantics. `select:tool_a,tool_b` still fetches all exact, case-sensitive name matches.
 
 Bare regex queries match the tool name on its own, so `_search$` finds tools such as `alpha_search`. Name matches rank ahead of matches found only in the combined name and description.
 
